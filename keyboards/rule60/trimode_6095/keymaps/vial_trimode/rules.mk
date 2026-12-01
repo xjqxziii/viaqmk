@@ -1,0 +1,26 @@
+VIA_ENABLE = yes
+VIAL_ENABLE = yes
+UART_DRIVER_REQUIRED = yes
+WS2812_DRIVER_REQUIRED = yes
+MOUSEKEY_ENABLE = yes
+SRC += $(KEYMAP_PATH)/indicators.c
+
+RULE60_DEEP_SLEEP ?= no
+ifeq ($(RULE60_DEEP_SLEEP),yes)
+    OPT_DEFS += -DRULE60_DEEP_SLEEP
+    SRC += $(KEYMAP_PATH)/stop_mode.c
+endif
+
+RULE60_UNDERGLOW ?= no
+ifeq ($(RULE60_UNDERGLOW),yes)
+    RGBLIGHT_ENABLE = yes
+endif
+
+RULE60_PERSISTENT_SETTINGS ?= yes
+ifeq ($(RULE60_PERSISTENT_SETTINGS),yes)
+    EEPROM_DRIVER = custom
+    FLASH_DRIVER = spi
+    FNV_ENABLE = yes
+    OPT_DEFS += -DRULE60_PERSISTENT_SETTINGS
+    SRC += $(KEYMAP_PATH)/settings_storage.c
+endif

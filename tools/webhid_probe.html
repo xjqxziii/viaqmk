@@ -1,0 +1,61 @@
+<meta charset="utf-8">
+<title>6095 WebHID Probe</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 960px; margin: 40px auto; padding: 0 20px; }
+  button { font: inherit; padding: 10px 16px; }
+  pre { padding: 16px; background: #f3f4f6; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>6095 WebHID Probe</h1>
+<button id="probe">Select 6095 2.4G</button>
+<pre id="result">Waiting for device selection.</pre>
+<script>
+  const result = document.querySelector("#result");
+
+  function reportBytes(report) {
+    return report.items.reduce(
+      (bits, item) => bits + item.reportSize * item.reportCount,
+      0
+    ) / 8;
+  }
+
+  function describe(device) {
+    return {
+      productName: device.productName,
+      vendorId: `0x${device.vendorId.toString(16).padStart(4, "0")}`,
+      productId: `0x${device.productId.toString(16).padStart(4, "0")}`,
+      opened: device.opened,
+      collections: device.collections.map(collection => ({
+        usagePage: `0x${collection.usagePage.toString(16)}`,
+        usage: `0x${collection.usage.toString(16)}`,
+        inputReports: collection.inputReports.map(report => ({
+          reportId: report.reportId,
+          bytes: reportBytes(report),
+        })),
+        outputReports: collection.outputReports.map(report => ({
+          reportId: report.reportId,
+          bytes: reportBytes(report),
+        })),
+      })),
+    };
+  }
+
+  document.querySelector("#probe").addEventListener("click", async () => {
+    try {
+      const selected = await navigator.hid.requestDevice({
+        filters: [{ usagePage: 0xff60, usage: 0x61 }],
+      });
+      const granted = await navigator.hid.getDevices();
+      const receiver = granted.filter(
+        device => device.vendorId === 0x0c45 && device.productId === 0xfefe
+      );
+      result.textContent = JSON.stringify({
+        selectedCount: selected.length,
+        grantedReceiverCount: receiver.length,
+        selected: selected.map(describe),
+        grantedReceiver: receiver.map(describe),
+      }, null, 2);
+    } catch (error) {
+      result.textContent = `${error.name}: ${error.message}`;
+    }
+  });
+</script>

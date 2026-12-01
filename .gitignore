@@ -1,0 +1,13 @@
+# macOS
+.DS_Store
+
+# 日志
+flash.log
+
+# 分发包（可由 vial-web-6095/ 重新打包）
+vial-web-6095.zip
+
+# 厂商原始固件与中间固件，仅保留 V9
+6095-4-0822.bin
+rule60_6095_vial_*.bin
+!rule60_6095_vial_trimode_2g4_vial_v9.bin
