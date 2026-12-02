@@ -12,6 +12,7 @@
 #include "nvm_eeconfig.h"
 #include "nvm_eeprom_eeconfig_internal.h"
 #include "nvm_eeprom_via_internal.h"
+#include "qmk_settings.h"
 #include "spi_master.h"
 #include "timer.h"
 #include "via.h"
@@ -19,13 +20,15 @@
 #include <string.h>
 
 enum {
-    SETTINGS_BASE = 0x0F0000,
-    SLOT_COUNT = 2,
-    SLOT_SIZE = 2 * EXTERNAL_FLASH_SECTOR_SIZE,
+    SETTINGS_BASE        = 0x0F0000,
+    SLOT_COUNT           = 2,
+    SLOT_SIZE            = 4 * EXTERNAL_FLASH_SECTOR_SIZE,
     SETTINGS_REGION_SIZE = EXTERNAL_FLASH_SECTOR_SIZE + SLOT_COUNT * SLOT_SIZE,
-    SAVE_DELAY_MS = 1000,
-    LEGACY_KEYMAP_END = VIA_EEPROM_CONFIG_END + RULE60_LEGACY_LAYER_COUNT * MATRIX_ROWS * MATRIX_COLS * 2,
-    ADDITIONAL_LAYER_BYTES = EEPROM_SIZE - RULE60_LEGACY_EEPROM_SIZE,
+    SAVE_DELAY_MS        = 1000,
+    V9_LAYER_COUNT       = 8,
+    V9_EEPROM_SIZE       = RULE60_LEGACY_EEPROM_SIZE + (V9_LAYER_COUNT - RULE60_LEGACY_LAYER_COUNT) * MATRIX_ROWS * MATRIX_COLS * 2,
+    OLD_VIAL_ENTRY_COUNT = 32,
+    OLD_SLOT_SIZE        = 2 * EXTERNAL_FLASH_SECTOR_SIZE,
 };
 
 enum storage_status {
@@ -44,13 +47,22 @@ typedef struct {
 static const uint8_t expected_jedec_id[] = {0x85, 0x60, 0x14};
 static const uint8_t owner_signature[] = {'R', 'u', 'l', 'e', '6', '0', ' ', '6', '0', '9', '5', ' ', 'V', 'i', 'a', 'l', 1};
 static const uint32_t legacy_snapshot_magic = 0x31564B52;
-static const uint32_t snapshot_magic = 0x32564B52;
+static const uint32_t v9_snapshot_magic = 0x32564B52;
+static const uint32_t snapshot_magic = 0x33564B52;
 
 _Static_assert(SETTINGS_BASE >= 0x10000 && SETTINGS_BASE % EXTERNAL_FLASH_SECTOR_SIZE == 0, "Settings must be outside the stock erase block");
 _Static_assert(SETTINGS_BASE + SETTINGS_REGION_SIZE < EXTERNAL_FLASH_SIZE, "Settings must fit on the SPI flash");
 _Static_assert(EEPROM_SIZE + EXTERNAL_FLASH_PAGE_SIZE <= SLOT_SIZE, "A settings slot must fit a complete EEPROM image and its header");
 _Static_assert(sizeof(snapshot_header_t) <= EXTERNAL_FLASH_PAGE_SIZE, "The snapshot header must fit on one page");
-_Static_assert(LEGACY_KEYMAP_END < RULE60_LEGACY_EEPROM_SIZE, "The old keymap must fit in the old snapshot");
+_Static_assert(VIAL_TAP_DANCE_ENTRIES <= 128, "Vial GUI supports at most 128 tap dances");
+_Static_assert(VIAL_COMBO_ENTRIES <= 128, "Vial GUI supports at most 128 combos");
+_Static_assert(VIAL_KEY_OVERRIDE_ENTRIES <= 128, "Vial GUI supports at most 128 key overrides");
+_Static_assert(VIAL_ALT_REPEAT_KEY_ENTRIES <= 128, "Vial GUI supports at most 128 alternate repeat keys");
+_Static_assert(DYNAMIC_KEYMAP_MACRO_COUNT <= 128, "Vial keycodes support at most 128 macros");
+_Static_assert(VIAL_TAP_DANCE_ENTRIES >= OLD_VIAL_ENTRY_COUNT, "Migration requires all old tap dance entries");
+_Static_assert(VIAL_COMBO_ENTRIES >= OLD_VIAL_ENTRY_COUNT, "Migration requires all old combo entries");
+_Static_assert(VIAL_KEY_OVERRIDE_ENTRIES >= OLD_VIAL_ENTRY_COUNT, "Migration requires all old key override entries");
+_Static_assert(VIAL_ALT_REPEAT_KEY_ENTRIES >= OLD_VIAL_ENTRY_COUNT, "Migration requires all old alternate repeat key entries");
 
 static uint8_t settings[EEPROM_SIZE];
 static uint8_t jedec_id[sizeof(expected_jedec_id)];
@@ -68,6 +80,10 @@ static void mark_dirty(void) {
 
 static uint32_t slot_address(uint8_t slot) {
     return SETTINGS_BASE + EXTERNAL_FLASH_SECTOR_SIZE + slot * SLOT_SIZE;
+}
+
+static uint32_t old_slot_address(uint8_t slot) {
+    return SETTINGS_BASE + EXTERNAL_FLASH_SECTOR_SIZE + slot * OLD_SLOT_SIZE;
 }
 
 static bool read_jedec_id(void) {
@@ -100,7 +116,7 @@ static uint32_t snapshot_checksum(uint32_t sequence, size_t length) {
 }
 
 static bool recognized_snapshot(const snapshot_header_t *header) {
-    return header->magic == snapshot_magic || header->magic == legacy_snapshot_magic;
+    return header->magic == snapshot_magic || header->magic == v9_snapshot_magic || header->magic == legacy_snapshot_magic;
 }
 
 static bool settings_payload_enabled(void) {
@@ -108,15 +124,44 @@ static bool settings_payload_enabled(void) {
     return nvm_eeconfig_is_enabled() && memcmp(settings + VIA_EEPROM_MAGIC_ADDR, invalid_via_magic, sizeof(invalid_via_magic)) != 0;
 }
 
-static void upgrade_legacy_settings(void) {
+static void upgrade_settings(uint8_t source_layers, size_t source_size) {
     if (!settings_payload_enabled()) {
         memset(settings, 0, sizeof(settings));
         return;
     }
 
-    /* Keep the existing keymap and move the Vial settings and macros past the new layers. */
-    memmove(settings + LEGACY_KEYMAP_END + ADDITIONAL_LAYER_BYTES, settings + LEGACY_KEYMAP_END, RULE60_LEGACY_EEPROM_SIZE - LEGACY_KEYMAP_END);
-    for (uint8_t layer = RULE60_LEGACY_LAYER_COUNT; layer < DYNAMIC_KEYMAP_LAYER_COUNT; layer++) {
+    size_t source_keymap_end   = VIA_EEPROM_CONFIG_END + source_layers * MATRIX_ROWS * MATRIX_COLS * 2;
+    size_t target_keymap_end   = VIA_EEPROM_CONFIG_END + DYNAMIC_KEYMAP_LAYER_COUNT * MATRIX_ROWS * MATRIX_COLS * 2;
+    size_t source_tap_dance    = source_keymap_end + sizeof(qmk_settings_t);
+    size_t source_combo        = source_tap_dance + OLD_VIAL_ENTRY_COUNT * sizeof(vial_tap_dance_entry_t);
+    size_t source_key_override = source_combo + OLD_VIAL_ENTRY_COUNT * sizeof(vial_combo_entry_t);
+    size_t source_alt_repeat   = source_key_override + OLD_VIAL_ENTRY_COUNT * sizeof(vial_key_override_entry_t);
+    size_t source_macro        = source_alt_repeat + OLD_VIAL_ENTRY_COUNT * sizeof(vial_alt_repeat_key_entry_t);
+    size_t target_tap_dance    = target_keymap_end + sizeof(qmk_settings_t);
+    size_t target_combo        = target_tap_dance + VIAL_TAP_DANCE_ENTRIES * sizeof(vial_tap_dance_entry_t);
+    size_t target_key_override = target_combo + VIAL_COMBO_ENTRIES * sizeof(vial_combo_entry_t);
+    size_t target_alt_repeat   = target_key_override + VIAL_KEY_OVERRIDE_ENTRIES * sizeof(vial_key_override_entry_t);
+    size_t target_macro        = target_alt_repeat + VIAL_ALT_REPEAT_KEY_ENTRIES * sizeof(vial_alt_repeat_key_entry_t);
+    if (source_macro > source_size || target_macro > sizeof(settings) || source_size - source_macro > sizeof(settings) - target_macro) {
+        memset(settings, 0, sizeof(settings));
+        return;
+    }
+    size_t source_macro_size = source_size - source_macro;
+
+    /* Move from the end backwards so source ranges are not overwritten. */
+    memmove(settings + target_macro, settings + source_macro, source_macro_size);
+    memmove(settings + target_alt_repeat, settings + source_alt_repeat, OLD_VIAL_ENTRY_COUNT * sizeof(vial_alt_repeat_key_entry_t));
+    memmove(settings + target_key_override, settings + source_key_override, OLD_VIAL_ENTRY_COUNT * sizeof(vial_key_override_entry_t));
+    memmove(settings + target_combo, settings + source_combo, OLD_VIAL_ENTRY_COUNT * sizeof(vial_combo_entry_t));
+    memmove(settings + target_tap_dance, settings + source_tap_dance, OLD_VIAL_ENTRY_COUNT * sizeof(vial_tap_dance_entry_t));
+    memmove(settings + target_keymap_end, settings + source_keymap_end, sizeof(qmk_settings_t));
+
+    memset(settings + target_tap_dance + OLD_VIAL_ENTRY_COUNT * sizeof(vial_tap_dance_entry_t), 0, (VIAL_TAP_DANCE_ENTRIES - OLD_VIAL_ENTRY_COUNT) * sizeof(vial_tap_dance_entry_t));
+    memset(settings + target_combo + OLD_VIAL_ENTRY_COUNT * sizeof(vial_combo_entry_t), 0, (VIAL_COMBO_ENTRIES - OLD_VIAL_ENTRY_COUNT) * sizeof(vial_combo_entry_t));
+    memset(settings + target_key_override + OLD_VIAL_ENTRY_COUNT * sizeof(vial_key_override_entry_t), 0, (VIAL_KEY_OVERRIDE_ENTRIES - OLD_VIAL_ENTRY_COUNT) * sizeof(vial_key_override_entry_t));
+    memset(settings + target_alt_repeat + OLD_VIAL_ENTRY_COUNT * sizeof(vial_alt_repeat_key_entry_t), 0, (VIAL_ALT_REPEAT_KEY_ENTRIES - OLD_VIAL_ENTRY_COUNT) * sizeof(vial_alt_repeat_key_entry_t));
+
+    for (uint8_t layer = source_layers; layer < DYNAMIC_KEYMAP_LAYER_COUNT; layer++) {
         for (uint8_t row = 0; row < MATRIX_ROWS; row++) {
             for (uint8_t col = 0; col < MATRIX_COLS; col++) {
                 dynamic_keymap_set_keycode(layer, row, col, KC_TRNS);
@@ -127,13 +172,22 @@ static void upgrade_legacy_settings(void) {
     mark_dirty();
 }
 
-static bool load_snapshot(uint8_t slot, const snapshot_header_t *header) {
+static bool load_snapshot(uint32_t address, int8_t slot, const snapshot_header_t *header) {
     if (!recognized_snapshot(header)) {
         return false;
     }
-    bool legacy = header->magic == legacy_snapshot_magic;
-    size_t length = legacy ? RULE60_LEGACY_EEPROM_SIZE : sizeof(settings);
-    if (flash_read_range(slot_address(slot) + EXTERNAL_FLASH_PAGE_SIZE, settings, length) != FLASH_STATUS_SUCCESS) {
+    uint8_t source_layers = DYNAMIC_KEYMAP_LAYER_COUNT;
+    size_t length = sizeof(settings);
+    if (header->magic == legacy_snapshot_magic) {
+        source_layers = RULE60_LEGACY_LAYER_COUNT;
+        length = RULE60_LEGACY_EEPROM_SIZE;
+    } else if (header->magic == v9_snapshot_magic) {
+        source_layers = V9_LAYER_COUNT;
+        length = V9_EEPROM_SIZE;
+    }
+
+    memset(settings, 0, sizeof(settings));
+    if (flash_read_range(address + EXTERNAL_FLASH_PAGE_SIZE, settings, length) != FLASH_STATUS_SUCCESS) {
         status = STORAGE_IO_ERROR;
         return false;
     }
@@ -141,13 +195,16 @@ static bool load_snapshot(uint8_t slot, const snapshot_header_t *header) {
         return false;
     }
     generation = header->generation;
-    active_slot = slot;
-    if (legacy) {
-        upgrade_legacy_settings();
+    if (header->magic != snapshot_magic) {
+        active_slot = -1;
+        upgrade_settings(source_layers, length);
     } else if (settings_payload_enabled() && !via_eeprom_is_valid()) {
-        /* The version-2 header describes the EEPROM layout for this keymap.
+        /* The current header describes the EEPROM layout for this keymap.
          * Compatible builds can have different automatically generated IDs. */
         via_eeprom_set_valid(true);
+        active_slot = slot;
+    } else {
+        active_slot = slot;
     }
     return true;
 }
@@ -175,21 +232,48 @@ void eeprom_driver_init(void) {
         return;
     }
 
-    snapshot_header_t headers[SLOT_COUNT];
-    for (uint8_t slot = 0; slot < SLOT_COUNT; slot++) {
-        if (flash_read_range(slot_address(slot), &headers[slot], sizeof(headers[slot])) != FLASH_STATUS_SUCCESS) {
+    struct {
+        uint32_t address;
+        int8_t slot;
+        snapshot_header_t header;
+        bool tried;
+    } candidates[] = {
+        {.address = slot_address(0), .slot = 0},
+        {.address = slot_address(1), .slot = 1},
+        {.address = old_slot_address(1), .slot = -1},
+    };
+    for (size_t index = 0; index < ARRAY_SIZE(candidates); index++) {
+        if (flash_read_range(candidates[index].address, &candidates[index].header, sizeof(candidates[index].header)) != FLASH_STATUS_SUCCESS) {
             status = STORAGE_IO_ERROR;
             return;
         }
     }
 
     status = STORAGE_READY;
-    /* Generations wrap around, and the two committed snapshots differ by at most one. */
-    uint32_t difference = headers[1].generation - headers[0].generation;
-    uint8_t newest = recognized_snapshot(&headers[1]) && (!recognized_snapshot(&headers[0]) || (difference && difference < 0x80000000u));
-    if (!load_snapshot(newest, &headers[newest]) && !load_snapshot(newest ^ 1, &headers[newest ^ 1])) {
-        memset(settings, 0, sizeof(settings));
+    for (size_t attempt = 0; attempt < ARRAY_SIZE(candidates); attempt++) {
+        int8_t newest = -1;
+        for (size_t index = 0; index < ARRAY_SIZE(candidates); index++) {
+            if (candidates[index].tried || !recognized_snapshot(&candidates[index].header)) {
+                continue;
+            }
+            if (newest < 0) {
+                newest = index;
+                continue;
+            }
+            uint32_t difference = candidates[index].header.generation - candidates[newest].header.generation;
+            if (difference && difference < 0x80000000u) {
+                newest = index;
+            }
+        }
+        if (newest < 0) {
+            break;
+        }
+        candidates[newest].tried = true;
+        if (load_snapshot(candidates[newest].address, candidates[newest].slot, &candidates[newest].header)) {
+            return;
+        }
     }
+    memset(settings, 0, sizeof(settings));
 }
 
 static bool claim_region(void) {

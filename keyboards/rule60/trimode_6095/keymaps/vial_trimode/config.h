@@ -7,13 +7,20 @@
 #define NKRO_DEFAULT_ON true
 
 #undef DYNAMIC_KEYMAP_LAYER_COUNT
-#define DYNAMIC_KEYMAP_LAYER_COUNT 8
+#define DYNAMIC_KEYMAP_LAYER_COUNT 32
 
-/* Allocate space for the added layers without shrinking Vial's macro buffer. */
+/* Vial GUI exposes at most 128 entries for each dynamic feature. */
+#define DYNAMIC_KEYMAP_MACRO_COUNT 128
+#define VIAL_TAP_DANCE_ENTRIES 128
+#define VIAL_COMBO_ENTRIES 128
+#define VIAL_KEY_OVERRIDE_ENTRIES 128
+#define VIAL_ALT_REPEAT_KEY_ENTRIES 128
+
+/* Keep enough room for all tables and a macro buffer larger than 3 KiB. */
 #define RULE60_LEGACY_LAYER_COUNT 4
 #define RULE60_LEGACY_EEPROM_SIZE 4096
 #undef TRANSIENT_EEPROM_SIZE
-#define TRANSIENT_EEPROM_SIZE (RULE60_LEGACY_EEPROM_SIZE + (DYNAMIC_KEYMAP_LAYER_COUNT - RULE60_LEGACY_LAYER_COUNT) * MATRIX_ROWS * MATRIX_COLS * 2)
+#define TRANSIENT_EEPROM_SIZE (12 * 1024)
 
 #define UART_DRIVER SD1
 #define UART_TX_PIN A9

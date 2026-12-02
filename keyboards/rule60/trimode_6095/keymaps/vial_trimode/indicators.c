@@ -22,6 +22,7 @@ enum {
     PAIR_BLINK_STEP_MS = 200,
     PAIR_DURATION_MS = 60000,
     CONNECTED_NOTICE_MS = 3000,
+    BATTERY_NOTICE_MS = 3000,
     RESET_STEP_MS = 200,
     RESET_STEPS = 9,
     LOW_BATTERY_STEP_MS = 500,
@@ -44,6 +45,7 @@ enum pattern {
     RECONNECT_BLINK,
     PAIR_BLINK,
     CONNECTED_NOTICE,
+    BATTERY_NOTICE,
     FACTORY_RESET,
 };
 
@@ -55,6 +57,7 @@ static enum color os_color;
 static uint32_t os_notice_started;
 static uint8_t battery = UINT8_MAX;
 static uint32_t low_battery_since;
+static bool battery_notice_pending;
 static bool radio_asleep;
 
 static bool charge_sample;
@@ -85,11 +88,34 @@ bool indicators_usb_powered(void) {
     return !gpio_read_pin(USB_POWER_SENSE_PIN);
 }
 
+static enum color battery_color(uint8_t percentage) {
+    if (percentage > 100) {
+        return OFF;
+    }
+    if (percentage >= 76) {
+        return GREEN;
+    }
+    if (percentage >= 51) {
+        return BLUE;
+    }
+    if (percentage >= 21) {
+        return YELLOW;
+    }
+    return RED;
+}
+
 void indicators_set_battery(uint8_t percentage) {
-    if (battery > 20 && percentage <= 20) {
+    enum color previous_color = battery_color(battery);
+    enum color next_color = battery_color(percentage);
+    bool critical_band_changed = battery <= 100 && ((battery <= 5) != (percentage <= 5));
+    if ((battery > 20 && percentage <= 20) || (battery > 5 && percentage <= 5)) {
         low_battery_since = timer_read32();
     }
     battery = percentage;
+    if (!indicators_usb_powered() && (battery_notice_pending || previous_color != next_color || critical_band_changed)) {
+        set_pattern(BATTERY_NOTICE);
+    }
+    battery_notice_pending = false;
 }
 
 void indicators_set_asleep(bool asleep) {
@@ -115,7 +141,7 @@ void indicators_select_mode(enum wireless_mode mode, bool pairing, bool manual) 
         os_color = OFF;
     }
     if (mode == MODE_USB) {
-        mode_color = RED;
+        mode_color = WHITE;
         set_pattern(manual ? USB_BLINK : IDLE);
     } else {
         mode_color = mode == MODE_2G4 ? YELLOW : BLUE;
@@ -140,12 +166,13 @@ void indicators_radio_status(enum radio_connection_status status) {
             }
             break;
         case RADIO_CONNECTED:
+            battery_notice_pending = true;
             if (pattern != CONNECTED_NOTICE) {
                 set_pattern(CONNECTED_NOTICE);
             }
             break;
         case RADIO_DISCONNECTED:
-            if (pattern == CONNECTED_NOTICE) {
+            if (pattern == CONNECTED_NOTICE || pattern == BATTERY_NOTICE) {
                 set_pattern(RECONNECT_BLINK);
             }
             break;
@@ -207,13 +234,21 @@ static enum color indicator_color(uint32_t elapsed, bool caps_lock) {
             duration = CONNECTED_NOTICE_MS;
             step = CONNECTED_NOTICE_MS;
             break;
+        case BATTERY_NOTICE:
+            if (elapsed < BATTERY_NOTICE_MS) {
+                return battery_color(battery);
+            }
+            set_pattern(IDLE);
+            duration = 0;
+            step = 1;
+            break;
         case FACTORY_RESET:
             if (elapsed < RESET_STEPS * RESET_STEP_MS) {
                 static const enum color colors[] = {RED, GREEN, BLUE};
                 return colors[(elapsed / RESET_STEP_MS) % 3];
             }
             set_pattern(IDLE);
-            return caps_lock ? RED : OFF;
+            return caps_lock ? WHITE : OFF;
         default:
             duration = 0;
             step = 1;
@@ -226,14 +261,14 @@ static enum color indicator_color(uint32_t elapsed, bool caps_lock) {
         uint32_t step = battery <= 5 ? CRITICAL_BATTERY_STEP_MS : LOW_BATTERY_STEP_MS;
         return (timer_elapsed32(low_battery_since) / step) % 2 == 0 ? RED : OFF;
     }
-    return caps_lock ? RED : OFF;
+    return caps_lock ? WHITE : OFF;
 }
 
 void indicators_task(bool caps_lock) {
     uint32_t now = timer_read32();
     enum color color = OFF;
     if (!radio_asleep) {
-        color = charging_notice_active(now) && pattern != FACTORY_RESET && os_color == OFF ? RED : indicator_color(now - pattern_started, caps_lock);
+        color = charging_notice_active(now) && pattern != FACTORY_RESET && os_color == OFF ? WHITE : indicator_color(now - pattern_started, caps_lock);
     }
     if (color != displayed_color) {
         uint8_t red = color == RED || color == YELLOW || color == WHITE ? BRIGHTNESS : 0;
